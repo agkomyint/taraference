@@ -50,6 +50,8 @@ pub async fn run(engine: InferenceEngine, port: u16) -> Result<()> {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/score", post(score))
+        .route("/v1/next", post(next_words))
         .route("/v1/chat/completions", post(chat_completions))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -115,6 +117,72 @@ async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
             owned_by: "taraference".into(),
         }],
     })
+}
+
+/// POST /v1/score {"input": ["text", ...]} -> per-text naturalness under the model.
+/// bits_per_byte = total NLL / ln 2 / UTF-8 bytes (lower = more natural).
+async fn score(State(state): State<AppState>, Json(req): Json<serde_json::Value>) -> Response {
+    let inputs: Vec<String> = match &req["input"] {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    if inputs.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "input must be a string or array of strings");
+    }
+    info!(n = inputs.len(), "POST /v1/score");
+    let result = tokio::task::spawn_blocking(move || {
+        let mut eng = state.engine.lock().expect("engine lock");
+        // Score in sorted order so texts sharing a beginning reuse work, then restore order.
+        let mut order: Vec<usize> = (0..inputs.len()).collect();
+        order.sort_by(|&a, &b| inputs[a].cmp(&inputs[b]));
+        let mut data = vec![serde_json::Value::Null; inputs.len()];
+        for index in order {
+            let text = &inputs[index];
+            let n_tok = eng.tokenizer().encode(text, false).len();
+            let t0 = std::time::Instant::now();
+            let (pieces, total, bytes) = eng.score(text)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            data[index] = serde_json::json!({
+                "index": index,
+                "pieces_count": pieces.len(),
+                "bytes": bytes,
+                "nll": total,
+                "bits_per_byte": total / std::f64::consts::LN_2 / bytes.max(1) as f64,
+                "tokens": n_tok,
+                "ms": ms,
+                "pieces": pieces.iter().map(|(t, n)| serde_json::json!([t, n])).collect::<Vec<_>>(),
+            });
+        }
+        Ok::<_, anyhow::Error>(data)
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => Json(serde_json::json!({ "object": "list", "data": data })).into_response(),
+        Ok(Err(e)) => api_err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("score task join: {e}")),
+    }
+}
+
+/// POST /v1/next {"text": "...", "k": 5, "heal": true} -> keyboard suggestions.
+async fn next_words(State(state): State<AppState>, Json(req): Json<serde_json::Value>) -> Response {
+    let text = req["text"].as_str().unwrap_or("").to_string();
+    let k = req["k"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+    let heal = req["heal"].as_bool().unwrap_or(true);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut eng = state.engine.lock().expect("engine lock");
+        eng.next_suggestions(&text, k, heal)
+    })
+    .await;
+    match result {
+        Ok(Ok((partial, sugg))) => Json(serde_json::json!({
+            "partial": partial,
+            "suggestions": sugg.iter().map(|(c, p)| serde_json::json!({"completion": c, "prob": p})).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Ok(Err(e)) => api_err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("next task join: {e}")),
+    }
 }
 
 async fn embeddings(State(state): State<AppState>, Json(req): Json<EmbeddingRequest>) -> Response {

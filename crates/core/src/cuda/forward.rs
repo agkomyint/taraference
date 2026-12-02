@@ -38,6 +38,34 @@ impl CudaModel {
         Ok(out)
     }
 
+    /// Negative log-likelihood (nats) of `target` under the current logits,
+    /// `logsumexp(logits) - logits[target]`, without building the (id, logit) list.
+    pub fn current_nll(&self, target: u32) -> Result<f32> {
+        let active = self
+            .output
+            .as_ref()
+            .map_or(self.token_embd.n_cols, |m| m.n_cols);
+        let host = self.stream.clone_dtoh(&self.logits)?;
+        let row = &host[..active.min(host.len())];
+        let special = match self.output_special_id {
+            Some(id) => Some((id, self.stream.clone_dtoh(&self.special_logit)?.first().copied().unwrap_or(f32::NEG_INFINITY))),
+            None => None,
+        };
+        let mut max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if let Some((_, s)) = special {
+            max = max.max(s);
+        }
+        let mut sum: f32 = row.iter().map(|&v| (v - max).exp()).sum();
+        if let Some((_, s)) = special {
+            sum += (s - max).exp();
+        }
+        let t = match special {
+            Some((id, s)) if id == target => s,
+            _ => row.get(target as usize).copied().unwrap_or(f32::NEG_INFINITY),
+        };
+        Ok(max + sum.ln() - t)
+    }
+
     /// Run a complete input and return its last-token, final-RMSNorm hidden
     /// state. Qwen3 embedding models use this vector, truncated to the requested
     /// Matryoshka dimension and L2-normalized.

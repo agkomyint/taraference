@@ -254,6 +254,28 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Streaming text for the reply so far, minus what was already emitted.
+    /// Byte-level BPE (e.g. Tara 2.0 Burmese) splits one character across
+    /// tokens; decoding token by token prints U+FFFD. Decode the whole reply and
+    /// hold back a trailing incomplete character until the next token.
+    /// At the end (`finish`) a still-incomplete tail (reply cut by max_new) is dropped.
+    fn stream_delta(&self, reply_ids: &[u32], emitted: &mut usize, finish: bool) -> String {
+        let full = self.tok.decode(reply_ids);
+        let mut end = full.len();
+        let max_held = if finish { usize::MAX } else { 3 };
+        let mut held = 0;
+        while held < max_held && full[..end].ends_with('\u{FFFD}') {
+            end -= '\u{FFFD}'.len_utf8();
+            held += 1;
+        }
+        if end <= *emitted || !full.is_char_boundary(*emitted) {
+            return String::new();
+        }
+        let out = full[*emitted..end].to_string();
+        *emitted = end;
+        out
+    }
+
     fn build_user_prompt(&self, user: &str, first: bool) -> String {
         if std::env::var_os("TARAFER_TARA141_SFT").is_some() {
             return format!(
@@ -392,6 +414,7 @@ impl<'a> Session<'a> {
         }
 
         let mut stop = StopReason::MaxNew;
+        let mut emitted = 0usize;
         let t1 = Instant::now();
         let mut step = 0usize;
         let mut pld_proposed = 0usize;
@@ -418,12 +441,15 @@ impl<'a> Session<'a> {
                 break;
             }
             reply_ids.push(next);
-            reply.push_str(&piece);
+            let out = self.stream_delta(&reply_ids, &mut emitted, false);
+            reply.push_str(&out);
             if self.print_stream {
-                print!("{piece}");
+                print!("{out}");
                 let _ = io::stdout().flush();
             }
-            on_token(&piece);
+            if !out.is_empty() {
+                on_token(&out);
+            }
             step += 1;
             if step >= self.max_new {
                 stop = StopReason::MaxNew;
@@ -492,20 +518,33 @@ impl<'a> Session<'a> {
                 if step >= self.max_new {
                     break;
                 }
-                let piece = self.tok.decode(&[id]);
                 reply_ids.push(id);
-                reply.push_str(&piece);
+                let out = self.stream_delta(&reply_ids, &mut emitted, false);
+                reply.push_str(&out);
                 if self.print_stream {
-                    print!("{piece}");
+                    print!("{out}");
                     let _ = io::stdout().flush();
                 }
-                on_token(&piece);
+                if !out.is_empty() {
+                    on_token(&out);
+                }
                 step += 1;
             }
             if step >= self.max_new {
                 stop = StopReason::MaxNew;
                 break;
             }
+        }
+
+        // Flush any bytes held back by stream_delta (incomplete UTF-8 at the end).
+        let out = self.stream_delta(&reply_ids, &mut emitted, true);
+        if !out.is_empty() {
+            reply.push_str(&out);
+            if self.print_stream {
+                print!("{out}");
+                let _ = io::stdout().flush();
+            }
+            on_token(&out);
         }
 
         // Decode throughput covers accepted/generated tokens only. The ChatML

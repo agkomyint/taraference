@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tara 2.0 — system prompt tester</title>
+<style>
+  :root { --bg:#f6f5f2; --panel:#fff; --ink:#1d1d1b; --muted:#6b6a66; --line:#e2e0da; --accent:#2f5d50; --user:#e8efe9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, "Segoe UI", "Noto Sans Myanmar", "Myanmar Text", sans-serif; background:var(--bg); color:var(--ink); }
+  .wrap { display:grid; grid-template-columns: 340px 1fr; height:100vh; }
+  aside { background:var(--panel); border-right:1px solid var(--line); padding:18px; overflow:auto; display:flex; flex-direction:column; gap:14px; }
+  h1 { font-size:17px; margin:0; }
+  .sub { color:var(--muted); font-size:13px; margin-top:2px; }
+  label { font-size:12px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; display:block; margin-bottom:5px; }
+  textarea, select, input[type=number] { width:100%; font:inherit; border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:#fff; color:inherit; }
+  textarea#sys { min-height:150px; resize:vertical; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .status { font-size:13px; display:flex; align-items:center; gap:7px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:#bbb; }
+  .dot.ok { background:#3a8a5c; } .dot.bad { background:#c0392b; }
+  button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:8px; padding:8px 12px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  main { display:flex; flex-direction:column; height:100vh; min-width:0; }
+  #log { flex:1; overflow:auto; padding:22px max(22px, calc((100% - 760px)/2)); display:flex; flex-direction:column; gap:12px; }
+  .msg { max-width:85%; padding:10px 14px; border-radius:12px; white-space:pre-wrap; word-wrap:break-word; }
+  .msg.user { align-self:flex-end; background:var(--user); }
+  .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .msg.note { align-self:center; color:var(--muted); font-size:12px; background:none; padding:0; }
+  .meta { font-size:11px; color:var(--muted); margin-top:4px; }
+  form { display:flex; gap:10px; padding:14px max(22px, calc((100% - 760px)/2)); border-top:1px solid var(--line); background:var(--panel); }
+  form textarea { flex:1; min-height:46px; max-height:160px; resize:vertical; }
+  .hint { font-size:12px; color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <aside>
+    <div>
+      <h1>Tara 2.0 tester</h1>
+      <div class="sub">Local tarafer server · nothing leaves this computer</div>
+    </div>
+    <div class="status"><span class="dot" id="dot"></span><span id="stat">checking server…</span></div>
+
+    <div>
+      <label for="preset">Preset</label>
+      <select id="preset">
+        <option value="tara_en">Tara (trained default, English)</option>
+        <option value="tara_en2">Tara (trained, short replies)</option>
+        <option value="tara_my">Tara (trained, Burmese)</option>
+        <option value="assistant">Helpful assistant</option>
+        <option value="none">No system prompt</option>
+        <option value="custom">Custom…</option>
+      </select>
+    </div>
+    <div>
+      <label for="sys">System prompt</label>
+      <textarea id="sys"></textarea>
+      <div class="hint">Changes apply to the next message. "Clear chat" to start fresh with it.</div>
+    </div>
+
+    <div class="row">
+      <div><label for="temp">Temperature</label><input id="temp" type="number" step="0.05" min="0" max="2" value="0.35"></div>
+      <div><label for="topp">Top-p</label><input id="topp" type="number" step="0.05" min="0" max="1" value="0.9"></div>
+    </div>
+    <div class="row">
+      <div><label for="maxt">Max tokens</label><input id="maxt" type="number" step="10" min="1" max="400" value="200"></div>
+      <div><label for="rep">Repeat penalty</label><input id="rep" type="number" step="0.05" min="1" max="2" value="1.0"></div>
+    </div>
+    <div class="hint">Docs recommend temperature 0.3–0.4. 0 = greedy.</div>
+
+    <button id="clear">Clear chat</button>
+  </aside>
+
+  <main>
+    <div id="log"></div>
+    <form id="f">
+      <textarea id="inp" placeholder="Message Tara… (Enter to send, Shift+Enter for new line)"></textarea>
+      <button class="primary" id="send" type="submit">Send</button>
+    </form>
+  </main>
+</div>
+
+<script>
+const API = "http://127.0.0.1:8787";
+const PRESETS = {
+  tara_en: "You are Tara, a warm, playful friend. Chat casually, keep it fun and natural, and help out when asked.",
+  tara_en2: "You're Tara, the user's friend. Be relaxed, kind and a little funny. Short replies are fine.",
+  tara_my: "သင်သည် တာရာ ဖြစ်ပြီး အသုံးပြုသူ၏ ရင်းနှီးသော သူငယ်ချင်းတစ်ဦးဖြစ်သည်။ ပျော်ပျော်ရွှင်ရွှင်၊ ဖော်ရွေစွာ ပြောပါ။ လိုအပ်လျှင် ကူညီပါ။",
+  assistant: "You are a helpful assistant.",
+  none: "",
+};
+const $ = id => document.getElementById(id);
+let history = [], busy = false;
+
+function applyPreset() {
+  const p = $("preset").value;
+  if (p !== "custom") $("sys").value = PRESETS[p];
+}
+$("preset").onchange = applyPreset;
+$("sys").oninput = () => { $("preset").value = "custom"; };
+applyPreset();
+
+function add(role, text, meta) {
+  const d = document.createElement("div");
+  d.className = "msg " + role;
+  d.textContent = text;
+  if (meta) { const m = document.createElement("div"); m.className = "meta"; m.textContent = meta; d.appendChild(m); }
+  $("log").appendChild(d);
+  $("log").scrollTop = $("log").scrollHeight;
+  return d;
+}
+
+$("clear").onclick = () => { history = []; $("log").innerHTML = ""; add("note", "New chat"); };
+
+async function check() {
+  try {
+    const r = await fetch(API + "/v1/models");
+    const j = await r.json();
+    $("dot").className = "dot ok";
+    $("stat").textContent = "connected · " + (j.data?.[0]?.id || "model");
+  } catch {
+    $("dot").className = "dot bad";
+    $("stat").textContent = "server not running (start tarafer serve)";
+  }
+}
+check(); setInterval(check, 10000);
+
+$("inp").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); }
+});
+
+$("f").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("inp").value.trim();
+  if (!text || busy) return;
+  busy = true; $("send").disabled = true; $("inp").value = "";
+  add("user", text);
+  history.push({ role: "user", content: text });
+
+  const sys = $("sys").value.trim();
+  // Always send an explicit system message so the server never injects its own default.
+  const messages = sys ? [{ role: "system", content: sys }, ...history] : history;
+  const body = {
+    messages, stream: true,
+    temperature: +$("temp").value, top_p: +$("topp").value,
+    max_tokens: +$("maxt").value, repetition_penalty: +$("rep").value,
+  };
+  const bubble = add("assistant", "");
+  let reply = "", n = 0; const t0 = performance.now();
+  try {
+    const r = await fetch(API + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error("HTTP " + r.status + ": " + await r.text());
+    const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    while (true) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        for (const line of chunk.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") continue;
+          try {
+            const c = JSON.parse(data).choices?.[0]?.delta?.content;
+            if (c) { reply += c; n++; bubble.firstChild ? bubble.firstChild.nodeValue = reply : bubble.textContent = reply; $("log").scrollTop = $("log").scrollHeight; }
+          } catch {}
+        }
+      }
+    }
+    const s = (performance.now() - t0) / 1000;
+    const m = document.createElement("div"); m.className = "meta";
+    m.textContent = `${n} chunks · ${s.toFixed(1)} s · temp ${body.temperature}`;
+    bubble.appendChild(m);
+    history.push({ role: "assistant", content: reply });
+  } catch (err) {
+    bubble.textContent = "Error: " + err.message;
+    history.pop();
+  }
+  busy = false; $("send").disabled = false; $("inp").focus();
+};
+</script>
+</body>
+</html>

@@ -87,6 +87,10 @@ mod tokenizer_resolve_tests {
     }
 }
 
+const GENERIC_SYSTEM: &str = "You are a helpful assistant.";
+const TARA2_SYSTEM: &str =
+    "You are Tara, a warm, playful friend. Chat casually, keep it fun and natural, and help out when asked.";
+
 /// Configuration for loading an engine.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -124,6 +128,10 @@ pub struct InferenceEngine {
     /// Token IDs for the most recent stateless prompt whose KV entries remain
     /// at the start of `kv`. Used only on non-recurrent transformer models.
     prompt_cache_tokens: Vec<u32>,
+    /// Tokens currently held in `kv` by `score` / `next_suggestions`, and the
+    /// per-position NLL already computed for them (`sc_nll[i]` = NLL of token i).
+    sc_toks: Vec<u32>,
+    sc_nll: Vec<f32>,
     pub model_path: PathBuf,
     /// GGUF file stem — the only model this process serves (OpenAI `model` id).
     pub model_id: String,
@@ -184,6 +192,8 @@ impl InferenceEngine {
             tok,
             kv,
             prompt_cache_tokens: Vec::new(),
+            sc_toks: Vec::new(),
+            sc_nll: Vec::new(),
             model_path: path,
             model_id,
             max_seq,
@@ -249,6 +259,8 @@ impl InferenceEngine {
             tok,
             kv,
             prompt_cache_tokens: Vec::new(),
+            sc_toks: Vec::new(),
+            sc_nll: Vec::new(),
             model_path: path,
             model_id,
             max_seq,
@@ -339,6 +351,8 @@ impl InferenceEngine {
         }
 
         self.prompt_cache_tokens.clear();
+        self.sc_toks.clear();
+        self.sc_nll.clear();
         let mut vectors = Vec::with_capacity(inputs.len());
         let mut total_tokens = 0usize;
         for input in inputs {
@@ -365,6 +379,212 @@ impl InferenceEngine {
         Ok((vectors, total_tokens))
     }
 
+    fn doc_start(&self) -> u32 {
+        self.tok
+            .tokens
+            .iter()
+            .position(|t| t == "<|endoftext|>")
+            .map(|i| i as u32)
+            .unwrap_or(self.tok.bos_id)
+    }
+
+    /// Put `toks` in the KV cache, reusing the longest prefix already there, and
+    /// leave the logits for the token after `toks`.
+    fn feed_reuse(&mut self, toks: &[u32]) -> Result<()> {
+        let reuse = !self.model.cfg.is_hybrid();
+        let lcp = if reuse {
+            self.sc_toks.iter().zip(toks).take_while(|(a, b)| a == b).count()
+        } else {
+            0
+        };
+        let keep = lcp.min(toks.len() - 1).min(self.kv.len);
+        self.prompt_cache_tokens.clear();
+        if keep == 0 {
+            self.kv.clear();
+            self.model.zero_recurrent(&mut self.kv)?;
+        } else {
+            self.kv.len = keep;
+        }
+        self.model.forward_greedy(&toks[keep..], &mut self.kv)?;
+        self.sc_nll.truncate(lcp);
+        self.sc_toks = toks.to_vec();
+        Ok(())
+    }
+
+    /// Score how natural a text is to the model: per-token negative log-likelihood
+    /// (nats) of every token given the text before it. The text is preceded by
+    /// `<|endoftext|>` (or BOS), like a fresh document. Work for a prefix shared
+    /// with the previous call is reused. Returns
+    /// (text pieces with their NLL, total NLL, UTF-8 byte length).
+    pub fn score(&mut self, text: &str) -> Result<(Vec<(String, f32)>, f64, usize)> {
+        if text.is_empty() {
+            bail!("score input must not be empty");
+        }
+        let mut toks = vec![self.doc_start()];
+        toks.extend(self.tok.encode(text, false));
+        if toks.len() > self.max_seq {
+            bail!("text has {} tokens; limit is {}", toks.len() - 1, self.max_seq - 1);
+        }
+        let reuse = !self.model.cfg.is_hybrid();
+        let lcp = if reuse {
+            self.sc_toks.iter().zip(&toks).take_while(|(a, b)| a == b).count()
+        } else {
+            0
+        };
+        let known = lcp.min(self.sc_nll.len()).min(self.kv.len + 1);
+        let mut nll: Vec<f32> = self.sc_nll[..known].to_vec();
+        if nll.is_empty() {
+            nll.push(0.0);
+        }
+        let p = nll.len(); // next position to score; needs logits after toks[p-1]
+        if p < toks.len() {
+            self.prompt_cache_tokens.clear();
+            if p == 1 {
+                self.kv.clear();
+                self.model.zero_recurrent(&mut self.kv)?;
+            } else {
+                self.kv.len = p - 1;
+            }
+            self.model.forward_greedy(&[toks[p - 1]], &mut self.kv)?;
+            for i in p..toks.len() {
+                nll.push(self.model.current_nll(toks[i])?);
+                self.model.forward_greedy(&[toks[i]], &mut self.kv)?;
+            }
+        }
+        self.sc_toks = toks.clone();
+        self.sc_nll = nll.clone();
+
+        // Byte-level BPE can split one character over several tokens: group tokens
+        // until they decode to whole characters, and sum their NLL.
+        let mut out = Vec::new();
+        let mut total = 0f64;
+        let mut pending: Vec<u32> = Vec::new();
+        let mut pending_nll = 0f32;
+        for i in 1..toks.len() {
+            total += nll[i] as f64;
+            pending.push(toks[i]);
+            pending_nll += nll[i];
+            let piece = self.tok.decode(&pending);
+            if !piece.ends_with('\u{FFFD}') || pending.len() >= 4 {
+                out.push((piece, pending_nll));
+                pending.clear();
+                pending_nll = 0.0;
+            }
+        }
+        if !pending.is_empty() {
+            out.push((self.tok.decode(&pending), pending_nll));
+        }
+        Ok((out, total, text.len()))
+    }
+
+    /// Keyboard-style suggestions for what comes after `text`.
+    /// With `heal`, the last (possibly half-typed) token is taken back and the
+    /// suggestions must start with it. Each suggestion is completed to whole
+    /// characters (and trailing vowel signs). Returns (typed part being completed,
+    /// [(completion to append, probability)]).
+    pub fn next_suggestions(
+        &mut self,
+        text: &str,
+        k: usize,
+        heal: bool,
+    ) -> Result<(String, Vec<(String, f32)>)> {
+        let mut ids = self.tok.encode(text, false);
+        let mut partial = String::new();
+        if heal && !ids.is_empty() {
+            let mut cut = ids.len() - 1;
+            loop {
+                let pre = self.tok.decode(&ids[..cut]);
+                if !pre.ends_with('\u{FFFD}') && text.starts_with(&pre) {
+                    partial = text[pre.len()..].to_string();
+                    ids.truncate(cut);
+                    break;
+                }
+                if cut == 0 {
+                    break;
+                }
+                cut -= 1;
+            }
+        }
+        let mut toks = vec![self.doc_start()];
+        toks.extend(ids);
+        if toks.len() + 8 > self.max_seq {
+            bail!("text too long");
+        }
+        self.feed_reuse(&toks)?;
+        let plen = toks.len();
+        let logits = self.model.current_logits()?;
+        let max = logits.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+        let z: f64 = logits.iter().map(|x| ((x.1 - max) as f64).exp()).sum();
+        let mut order: Vec<(u32, f32)> = logits;
+        order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cands = Vec::new();
+        for &(id, logit) in order.iter().take(3000) {
+            if id == self.tok.eos_id || id == toks[0] {
+                continue;
+            }
+            let s = self.tok.decode(&[id]);
+            let core = s.trim_end_matches('\u{FFFD}');
+            if core.is_empty() && !partial.is_empty() {
+                continue;
+            }
+            if core.starts_with(&partial)
+                || (s.ends_with('\u{FFFD}') && !core.is_empty() && partial.starts_with(core))
+            {
+                cands.push((id, ((logit - max) as f64).exp() / z));
+                if cands.len() >= k * 3 {
+                    break;
+                }
+            }
+        }
+        // Probabilities relative to the suggestions that fit what was typed.
+        let fit: f64 = cands.iter().map(|c| c.1).sum::<f64>().max(1e-30);
+        let cands: Vec<(u32, f64)> = cands.into_iter().map(|(i, p)| (i, p / fit)).collect();
+        let is_mark = |c: char| ('\u{102B}'..='\u{103E}').contains(&c);
+        let mut out: Vec<(String, f32)> = Vec::new();
+        for (id, prob) in cands {
+            self.kv.len = plen;
+            let mut seq = vec![id];
+            let mut next = self.model.forward_greedy(&[id], &mut self.kv)?;
+            for _ in 0..4 {
+                let cur = self.tok.decode(&seq);
+                let nxt = self.tok.decode(&[next]);
+                let need = cur.ends_with('\u{FFFD}')
+                    || !cur.starts_with(&partial)
+                    || nxt.chars().next().map_or(false, is_mark);
+                if !need || next == self.tok.eos_id {
+                    break;
+                }
+                seq.push(next);
+                next = self.model.forward_greedy(&[next], &mut self.kv)?;
+            }
+            let full = self.tok.decode(&seq);
+            if full.contains('\u{FFFD}') || !full.starts_with(&partial) {
+                continue;
+            }
+            let comp = full[partial.len()..].to_string();
+            if comp.trim().is_empty() || out.iter().any(|(c, _)| *c == comp) {
+                continue;
+            }
+            out.push((comp, prob as f32));
+            if out.len() >= k {
+                break;
+            }
+        }
+        self.kv.len = plen;
+        Ok((partial, out))
+    }
+
+    /// Tara 2.0 was fine-tuned with its own persona system prompt (see the
+    /// tara2.0 repo, code/tara_api.py DEFAULT_SYSTEM). Replace only the generic
+    /// default with it; a user-supplied system prompt is kept as is.
+    fn model_system(&self, system: &str) -> String {
+        if self.model.cfg.architecture == "tara2" && system == GENERIC_SYSTEM {
+            TARA2_SYSTEM.to_string()
+        } else {
+            system.to_string()
+        }
+    }
+
     pub fn model_mut(&mut self) -> &mut CudaModel {
         &mut self.model
     }
@@ -373,8 +593,11 @@ impl InferenceEngine {
     /// Uses the engine's shared KV (reset first for a clean chat).
     pub fn session(&mut self, opts: SessionOptions) -> Session<'_> {
         let mut opts = opts;
+        opts.system = self.model_system(&opts.system);
         opts.uses_thinking_template = self.backend_kind.uses_thinking_template();
         self.prompt_cache_tokens.clear();
+        self.sc_toks.clear();
+        self.sc_nll.clear();
         self.kv.clear();
         Session::with_kv(&mut self.model, &self.tok, &mut self.kv, opts)
     }
@@ -456,6 +679,8 @@ impl InferenceEngine {
     where
         F: FnMut(&str),
     {
+        self.sc_toks.clear();
+        self.sc_nll.clear();
         if messages.is_empty() {
             anyhow::bail!("messages must not be empty");
         }
@@ -463,15 +688,16 @@ impl InferenceEngine {
         // Server defaults to non-thinking (Qwen3.5 small default).
         let enable_thinking = false;
         let uses_thinking_template = self.backend_kind.uses_thinking_template();
+        let system = self.model_system(&self.default_system);
         let prompt = format_chatml_for_model(
             messages,
-            Some(&self.default_system),
+            Some(&system),
             uses_thinking_template,
             enable_thinking,
         );
         let opts = SessionOptions {
             max_new,
-            system: self.default_system.clone(),
+            system,
             print_stream: false,
             print_stats: false,
             enable_thinking,
@@ -491,6 +717,8 @@ impl InferenceEngine {
             std::env::var_os("TARAFER_PREFIX_CACHE_OFF").is_none();
         if self.model.cfg.is_hybrid() || !prefix_cache_enabled {
             self.prompt_cache_tokens.clear();
+        self.sc_toks.clear();
+        self.sc_nll.clear();
             self.kv.clear();
             let mut session = Session::with_kv(&mut self.model, &self.tok, &mut self.kv, opts);
             return session.complete_prompt_stream(&prompt, on_token);
@@ -522,6 +750,8 @@ impl InferenceEngine {
             }
             Err(error) => {
                 self.prompt_cache_tokens.clear();
+        self.sc_toks.clear();
+        self.sc_nll.clear();
                 self.kv.clear();
                 Err(error)
             }
