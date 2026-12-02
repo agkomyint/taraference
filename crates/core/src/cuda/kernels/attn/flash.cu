@@ -24,7 +24,8 @@ extern "C" __global__ void attn_flash_partial(
     int pos0,
     int n_q,
     int n_split,
-    float scale
+    float scale,
+    int window
 ) {
     int h = (int)blockIdx.x;
     int s = (int)blockIdx.y;
@@ -39,8 +40,9 @@ extern "C" __global__ void attn_flash_partial(
     int seq_len = pos + 1;
 
     // Split [0, seq_len) across n_split
-    int chunk = (seq_len + n_split - 1) / n_split;
-    int t_begin = s * chunk;
+    int t_lo = (window > 0 && seq_len > window) ? seq_len - window : 0;
+    int chunk = (seq_len - t_lo + n_split - 1) / n_split;
+    int t_begin = t_lo + s * chunk;
     int t_end = t_begin + chunk;
     if (t_end > seq_len) t_end = seq_len;
 
@@ -127,7 +129,8 @@ extern "C" __global__ void attn_flash_partial_d(
     const int* __restrict__ pos0_ptr,
     int n_q,
     int n_split,
-    float scale
+    float scale,
+    int window
 ) {
     // Inline same logic with pos0 from device.
     int h = (int)blockIdx.x;
@@ -143,8 +146,9 @@ extern "C" __global__ void attn_flash_partial_d(
     int pos = pos0 + qi;
     int seq_len = pos + 1;
 
-    int chunk = (seq_len + n_split - 1) / n_split;
-    int t_begin = s * chunk;
+    int t_lo = (window > 0 && seq_len > window) ? seq_len - window : 0;
+    int chunk = (seq_len - t_lo + n_split - 1) / n_split;
+    int t_begin = t_lo + s * chunk;
     int t_end = t_begin + chunk;
     if (t_end > seq_len) t_end = seq_len;
 

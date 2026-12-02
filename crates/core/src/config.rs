@@ -18,6 +18,9 @@ pub enum RouterWeightMode {
     SelectedSoftmax,
     /// Selected weights retain their probability from the full expert softmax.
     FullSoftmax,
+    /// Tara 2.0: sigmoid scores, selection on score + per-expert bias,
+    /// weights = selected sigmoid scores normalised to sum 1.
+    SigmoidBias,
 }
 
 impl RouterWeightMode {
@@ -25,6 +28,7 @@ impl RouterWeightMode {
         match self {
             Self::SelectedSoftmax => "selected_softmax",
             Self::FullSoftmax => "full_softmax",
+            Self::SigmoidBias => "sigmoid_bias",
         }
     }
 
@@ -36,6 +40,7 @@ impl RouterWeightMode {
         match value.unwrap_or("selected_softmax") {
             "selected_softmax" => Ok(Self::SelectedSoftmax),
             "full_softmax" => Ok(Self::FullSoftmax),
+            "sigmoid_bias" => Ok(Self::SigmoidBias),
             other => Err(anyhow!("unsupported router_weight_mode {other:?}")),
         }
     }
@@ -101,6 +106,12 @@ pub struct ModelConfig {
     pub expert_ff: usize,
     /// First N layers use dense FFN; rest are MoE (Tara Llama-MoE).
     pub num_dense_layers: usize,
+    /// MoE: always-on shared experts per MoE layer (Tara 2.0). Packed after the routed experts.
+    pub n_shared_experts: usize,
+    /// Optional per-layer RoPE theta (empty = `rope_theta` everywhere).
+    pub layer_rope_theta: Vec<f32>,
+    /// Optional per-layer sliding attention window (empty or 0 = full causal).
+    pub layer_window: Vec<usize>,
 }
 
 impl ModelConfig {
@@ -236,6 +247,44 @@ impl ModelConfig {
             vec![LayerKind::FullAttention; n_layer]
         };
 
+        let is_tara2 = architecture == "tara2";
+        let opt_u = |key: String| -> Option<usize> {
+            gguf.meta_u32(&key)
+                .or_else(|| gguf.meta_u64(&key).map(|v| v as u32))
+                .map(|v| v as usize)
+        };
+        let (n_experts, router_top_k, expert_ff, num_dense_layers, n_shared_experts) = if is_tara2 {
+            (
+                opt_u(p("expert_count")).unwrap_or(0),
+                opt_u(p("expert_used_count")).unwrap_or(0),
+                opt_u(p("expert_feed_forward_length")).unwrap_or(0),
+                opt_u(p("leading_dense_block_count")).unwrap_or(1),
+                opt_u(p("expert_shared_count")).unwrap_or(0),
+            )
+        } else {
+            (0, 0, 0, n_layer, 0)
+        };
+        let (layer_rope_theta, layer_window) = if is_tara2 {
+            let local_theta = gguf
+                .meta_f32(&p("rope.freq_base_local"))
+                .or_else(|| opt_u(p("rope.freq_base_local")).map(|v| v as f32))
+                .unwrap_or(10_000.0);
+            let window = opt_u(p("attention.sliding_window")).unwrap_or(0);
+            let globals: Vec<usize> = gguf
+                .meta_array_u32(&p("attention.global_layers"))
+                .map(|v| v.into_iter().map(|x| x as usize).collect())
+                .unwrap_or_else(|| vec![0, n_layer / 2, n_layer.saturating_sub(1)]);
+            let theta = (0..n_layer)
+                .map(|i| if globals.contains(&i) { rope_theta } else { local_theta })
+                .collect();
+            let win = (0..n_layer)
+                .map(|i| if globals.contains(&i) { 0 } else { window })
+                .collect();
+            (theta, win)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         Ok(Self {
             architecture,
             n_vocab,
@@ -257,12 +306,27 @@ impl ModelConfig {
             ssm_n_v_heads,
             ssm_inner_size,
             layer_kinds,
-            n_experts: 0,
-            router_top_k: 0,
-            router_weight_mode: RouterWeightMode::SelectedSoftmax,
-            expert_ff: 0,
-            num_dense_layers: n_layer,
+            n_experts,
+            router_top_k,
+            router_weight_mode: if is_tara2 {
+                RouterWeightMode::SigmoidBias
+            } else {
+                RouterWeightMode::SelectedSoftmax
+            },
+            expert_ff,
+            num_dense_layers,
+            n_shared_experts,
+            layer_rope_theta,
+            layer_window,
         })
+    }
+
+    pub fn layer_theta(&self, li: usize) -> f32 {
+        self.layer_rope_theta.get(li).copied().unwrap_or(self.rope_theta)
+    }
+
+    pub fn layer_window(&self, li: usize) -> usize {
+        self.layer_window.get(li).copied().unwrap_or(0)
     }
 
     pub fn head_dim(&self) -> usize {

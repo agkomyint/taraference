@@ -526,6 +526,7 @@ impl CudaModel {
             theta: self.cfg.rope_theta,
             scale: (head_dim as f32).sqrt().recip(),
             use_device_pos: use_device_pos && n_tok_u == 1,
+            window: 0,
         };
 
         if let Some(e) = embeds {

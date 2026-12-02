@@ -106,6 +106,9 @@ mod tests {
             router_weight_mode: RouterWeightMode::SelectedSoftmax,
             expert_ff: 32,
             num_dense_layers: usize::from(experts == 0),
+            n_shared_experts: 0,
+            layer_rope_theta: Vec::new(),
+            layer_window: Vec::new(),
         }
     }
 

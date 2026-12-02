@@ -4,7 +4,8 @@ use super::decode::DecodeBackend;
 use super::device::init_device;
 use super::model::CudaModel;
 use super::types::{
-    FullAttnWeights, GpuLayer, GpuMat, LayerAttn, LayerFfn, LinearAttnWeights, WType, MAX_BATCH,
+    FullAttnWeights, GpuLayer, GpuMat, LayerAttn, LayerFfn, LinearAttnWeights, MoeFfnWeights,
+    WType, MAX_BATCH,
 };
 use crate::config::LayerKind;
 use crate::config::ModelConfig;
@@ -311,6 +312,27 @@ fn f32_host(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
 
 const Q6_COMPACT_BLOCK_BYTES: usize = 212;
 
+/// Tara 2.0 was trained with interleaved RoPE pairs (2i, 2i+1); our kernels rotate
+/// NeoX halves (i, i + hd/2). Reorder each head's output features to
+/// [even..., odd...]: q·k is unchanged and NeoX pair i == interleaved pair i.
+fn interleaved_to_neox_index(c: usize, head_dim: usize) -> usize {
+    let h = c / head_dim;
+    let j = c % head_dim;
+    let half = head_dim / 2;
+    let old = if j < half { 2 * j } else { 2 * (j - half) + 1 };
+    h * head_dim + old
+}
+
+fn permute_cols(raw: &[u8], col_bytes: usize, n_cols: usize, head_dim: usize) -> Vec<u8> {
+    let mut out = vec![0u8; raw.len()];
+    for c in 0..n_cols {
+        let o = interleaved_to_neox_index(c, head_dim);
+        out[c * col_bytes..(c + 1) * col_bytes]
+            .copy_from_slice(&raw[o * col_bytes..(o + 1) * col_bytes]);
+    }
+    out
+}
+
 fn align_q6_decode(raw: &[u8], n_rows: usize, n_cols: usize, col_bytes: usize) -> Vec<u8> {
     let n_blocks = n_rows / 256;
     let compact_col_bytes = n_blocks * Q6_COMPACT_BLOCK_BYTES;
@@ -459,6 +481,91 @@ impl CudaModel {
         };
         let upload_vec_plain =
             |name: &str| -> Result<_> { Ok(stream.clone_htod(&f32_host(gguf, name)?)?) };
+        let is_tara2 = cfg.architecture == "tara2";
+        let head_dim_cfg = cfg.head_dim();
+        // Raw Q8_0 bytes → GpuMat (column-major, n_rows per column).
+        let q8_mat = |raw: &[u8], n_rows: usize, n_cols: usize| -> Result<GpuMat> {
+            let col_bytes = GgmlType::Q8_0.nbytes(n_rows as u64) as usize;
+            if raw.len() != col_bytes * n_cols {
+                bail!("q8 slab size {} != {}x{}", raw.len(), col_bytes, n_cols);
+            }
+            Ok(GpuMat {
+                data: stream.clone_htod(raw)?,
+                decode_data: None,
+                compact_data: None,
+                n_rows,
+                n_cols,
+                col_bytes,
+                decode_col_bytes: col_bytes,
+                compact_col_bytes: 0,
+                wtype: WType::Q8_0,
+            })
+        };
+        let q8_tensor = |name: &str| -> Result<(&[u8], usize, usize)> {
+            let t = gguf.tensor(name).ok_or_else(|| anyhow!("missing {name}"))?;
+            if t.ggml_type != GgmlType::Q8_0 {
+                bail!("{name}: tara2 loader expects Q8_0, got {}", t.ggml_type.name());
+            }
+            let n_rows = t.dims[0] as usize;
+            let n_cols: usize = t.dims[1..].iter().map(|&d| d as usize).product();
+            Ok((gguf.tensor_data(t), n_rows, n_cols))
+        };
+        // q/k projection with RoPE pairing permuted to NeoX.
+        let upload_qk = |name: &str| -> Result<GpuMat> {
+            if !is_tara2 {
+                return upload_mat(name);
+            }
+            let (raw, n_rows, n_cols) = q8_tensor(name)?;
+            let cb = GgmlType::Q8_0.nbytes(n_rows as u64) as usize;
+            q8_mat(&permute_cols(raw, cb, n_cols, head_dim_cfg), n_rows, n_cols)
+        };
+        let upload_qk_norm = |name: &str| -> Result<_> {
+            let v = f32_host(gguf, name)?;
+            let v = if is_tara2 {
+                (0..v.len())
+                    .map(|c| v[interleaved_to_neox_index(c, v.len())])
+                    .collect()
+            } else {
+                v
+            };
+            Ok(stream.clone_htod(&v)?)
+        };
+        // Tara 2.0 MoE FFN: routed expert slabs + shared expert appended as id n_experts.
+        let upload_tara2_moe = |p: &str| -> Result<LayerFfn> {
+            let n_experts = cfg.n_experts;
+            let pack = |kind: &str| -> Result<GpuMat> {
+                let (raw, n_rows, n_cols) = q8_tensor(&format!("{p}.ffn_{kind}_exps.weight"))?;
+                let mut bytes = raw.to_vec();
+                let mut cols = n_cols;
+                if cfg.n_shared_experts > 0 {
+                    let (sraw, s_rows, s_cols) =
+                        q8_tensor(&format!("{p}.ffn_{kind}_shexp.weight"))?;
+                    if s_rows != n_rows || s_cols * n_experts != n_cols * cfg.n_shared_experts {
+                        bail!("{p} shared expert {kind} shape mismatch");
+                    }
+                    bytes.extend_from_slice(sraw);
+                    cols += s_cols;
+                }
+                q8_mat(&bytes, n_rows, cols)
+            };
+            let router = f32_host(gguf, &format!("{p}.ffn_gate_inp.weight"))?;
+            if router.len() != n_experts * cfg.n_embd {
+                bail!("{p} router has {} elems", router.len());
+            }
+            let bias = f32_host(gguf, &format!("{p}.exp_probs_b.bias"))
+                .unwrap_or_else(|_| vec![0.0; n_experts]);
+            Ok(LayerFfn::Moe(MoeFfnWeights {
+                router: stream.clone_htod(&router)?,
+                n_experts,
+                top_k: cfg.router_top_k,
+                expert_ff: cfg.expert_ff,
+                gate_all: pack("gate")?,
+                up_all: pack("up")?,
+                down_all: pack("down")?,
+                route_bias: Some(stream.clone_htod(&bias)?),
+                n_shared: cfg.n_shared_experts,
+            }))
+        };
 
         let mut token_embd = upload_mat("token_embd.weight")?;
         let output_norm = upload_vec("output_norm.weight")?;
@@ -545,15 +652,15 @@ impl CudaModel {
                 .unwrap_or(LayerKind::FullAttention);
             let attn = match kind {
                 LayerKind::FullAttention => LayerAttn::Full(FullAttnWeights {
-                    wq: upload_mat(&format!("{p}.attn_q.weight"))?,
+                    wq: upload_qk(&format!("{p}.attn_q.weight"))?,
                     bq: upload_vec(&format!("{p}.attn_q.bias")).ok(),
-                    wk: upload_mat(&format!("{p}.attn_k.weight"))?,
+                    wk: upload_qk(&format!("{p}.attn_k.weight"))?,
                     bk: upload_vec(&format!("{p}.attn_k.bias")).ok(),
                     wv: upload_mat(&format!("{p}.attn_v.weight"))?,
                     bv: upload_vec(&format!("{p}.attn_v.bias")).ok(),
                     wo: upload_mat(&format!("{p}.attn_output.weight"))?,
-                    attn_q_norm: upload_vec(&format!("{p}.attn_q_norm.weight")).ok(),
-                    attn_k_norm: upload_vec(&format!("{p}.attn_k_norm.weight")).ok(),
+                    attn_q_norm: upload_qk_norm(&format!("{p}.attn_q_norm.weight")).ok(),
+                    attn_k_norm: upload_qk_norm(&format!("{p}.attn_k_norm.weight")).ok(),
                     fused_q_gate: cfg.fused_q_gate,
                 }),
                 LayerKind::LinearAttention => {
@@ -591,10 +698,14 @@ impl CudaModel {
                 attn_norm: upload_vec(&format!("{p}.attn_norm.weight"))?,
                 ffn_norm,
                 attn,
-                ffn: LayerFfn::Dense {
-                    gate: upload_mat(&format!("{p}.ffn_gate.weight"))?,
-                    up: upload_mat(&format!("{p}.ffn_up.weight"))?,
-                    down: upload_mat(&format!("{p}.ffn_down.weight"))?,
+                ffn: if is_tara2 && cfg.is_moe() && i >= cfg.num_dense_layers {
+                    upload_tara2_moe(&p)?
+                } else {
+                    LayerFfn::Dense {
+                        gate: upload_mat(&format!("{p}.ffn_gate.weight"))?,
+                        up: upload_mat(&format!("{p}.ffn_up.weight"))?,
+                        down: upload_mat(&format!("{p}.ffn_down.weight"))?,
+                    }
                 },
             });
         }

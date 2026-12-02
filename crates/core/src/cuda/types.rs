@@ -98,6 +98,10 @@ pub struct MoeFfnWeights {
     pub up_all: GpuMat,
     /// Packed down: n_rows=expert_ff, n_cols=n_embd * n_experts.
     pub down_all: GpuMat,
+    /// Tara 2.0 aux-free router bias (selection only). Some → sigmoid router.
+    pub route_bias: Option<CudaSlice<f32>>,
+    /// Always-on shared experts, packed as expert ids n_experts.. in the slabs.
+    pub n_shared: usize,
 }
 
 pub enum LayerFfn {
@@ -228,6 +232,7 @@ pub struct Kernels {
     pub rms_norm: CudaFunction,
     /// Fused MoE FFN prep: rms + router top-k + Q8 quant (decode n_tok=1).
     pub moe_ffn_prep: CudaFunction,
+    pub moe_ffn_prep_sigmoid: CudaFunction,
     /// Fused attn prep: rms + Q8 quant (decode n_tok=1).
     pub attn_prep: CudaFunction,
     pub silu_mul: CudaFunction,

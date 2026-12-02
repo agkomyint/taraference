@@ -190,6 +190,14 @@ impl GgufFile {
         self.metadata.get(key).and_then(|v| v.as_f32())
     }
 
+    /// Integer array metadata (e.g. `tara2.attention.global_layers`).
+    pub fn meta_array_u32(&self, key: &str) -> Option<Vec<u32>> {
+        match self.metadata.get(key)? {
+            crate::Value::Array { items, .. } => items.iter().map(|v| v.as_u32()).collect(),
+            _ => None,
+        }
+    }
+
     pub fn meta_str(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).and_then(|v| v.as_str())
     }

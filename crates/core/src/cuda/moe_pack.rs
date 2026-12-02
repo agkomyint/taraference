@@ -421,6 +421,9 @@ impl CudaModel {
             router_weight_mode,
             expert_ff: meta.expert_ff,
             num_dense_layers: meta.num_dense_layers,
+            n_shared_experts: 0,
+            layer_rope_theta: Vec::new(),
+            layer_window: Vec::new(),
         };
 
         let mut weight_bytes = 0u64;
@@ -762,6 +765,8 @@ impl CudaModel {
                     gate_all,
                     up_all,
                     down_all,
+                    route_bias: None,
+                    n_shared: 0,
                 })
             };
             layers.push(GpuLayer {

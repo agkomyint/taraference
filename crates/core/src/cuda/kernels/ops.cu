@@ -637,3 +637,104 @@ extern "C" __global__ void copy_last_row(
     int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < dim) dst[i] = src[(size_t)(n_tok - 1) * (size_t)dim + i];
 }
+
+/// Tara 2.0 decode MoE prep (n_tok=1): RMSNorm → xb, sigmoid router with
+/// aux-free bias (bias used for selection only), weights = selected sigmoid
+/// scores / sum, then `n_shared` always-on slots (idx = n_experts + s, w = 1).
+/// Q8-quantizes xb. One block of 256 threads (8 warps, one warp per expert row).
+extern "C" __global__ void moe_ffn_prep_sigmoid_bias(
+    const float* __restrict__ x,
+    const float* __restrict__ ffn_norm,
+    float* __restrict__ xb,
+    const float* __restrict__ router,
+    const float* __restrict__ route_bias,
+    int* __restrict__ top_idx,
+    float* __restrict__ top_w,
+    signed char* __restrict__ q8,
+    float* __restrict__ d8,
+    int n_embd,
+    int n_experts,
+    int top_k,
+    int n_shared,
+    float eps
+) {
+    int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (int)blockDim.x >> 5;
+    __shared__ float red[256];
+    __shared__ float scores[64];
+    __shared__ float scale;
+
+    float local = 0.f;
+    for (int i = tid; i < n_embd; i += (int)blockDim.x) {
+        float v = x[i];
+        local += v * v;
+    }
+    red[tid] = local;
+    __syncthreads();
+    for (int s = (int)blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) scale = rsqrtf(red[0] / (float)n_embd + eps);
+    __syncthreads();
+    float sc = scale;
+    for (int i = tid; i < n_embd; i += (int)blockDim.x)
+        xb[i] = x[i] * sc * ffn_norm[i];
+    __syncthreads();
+
+    for (int e = warp; e < n_experts; e += nwarps) {
+        const float* wr = router + (size_t)e * (size_t)n_embd;
+        float acc = 0.f;
+        for (int i = lane; i < n_embd; i += 32) acc += wr[i] * xb[i];
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        if (lane == 0) scores[e] = 1.f / (1.f + expf(-acc));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float chosen[8];
+        float sum = 0.f;
+        unsigned long long used = 0ull;
+        for (int k = 0; k < top_k; k++) {
+            int best_i = 0;
+            float best_v = -1e30f;
+            for (int e = 0; e < n_experts; e++) {
+                if (used & (1ull << e)) continue;
+                float v = scores[e] + route_bias[e];
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = e;
+                }
+            }
+            used |= (1ull << best_i);
+            top_idx[k] = best_i;
+            chosen[k] = scores[best_i];
+            sum += chosen[k];
+        }
+        float inv = 1.f / (sum + 1e-9f);
+        for (int k = 0; k < top_k; k++) top_w[k] = chosen[k] * inv;
+        for (int s = 0; s < n_shared; s++) {
+            top_idx[top_k + s] = n_experts + s;
+            top_w[top_k + s] = 1.f;
+        }
+    }
+    __syncthreads();
+
+    int n_blocks = n_embd >> 5;
+    for (int bi = warp; bi < n_blocks; bi += nwarps) {
+        int i = (bi << 5) + lane;
+        float xi = xb[i];
+        float amax = fabsf(xi);
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, 16));
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, 1));
+        amax = __shfl_sync(0xffffffffu, amax, 0);
+        float d = amax * (1.0f / 127.0f);
+        q8[i] = amax == 0.f ? 0 : (signed char)__float2int_rn(xi / d);
+        if (lane == 0) d8[bi] = d;
+    }
+}

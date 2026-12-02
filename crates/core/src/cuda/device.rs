@@ -256,6 +256,7 @@ impl Kernels {
             embed_q4_0_one_d: module.load_function("embed_q4_0_one_d")?,
             rms_norm: module.load_function("rms_norm_f32")?,
             moe_ffn_prep: module.load_function("moe_ffn_prep_rms_router_quant")?,
+            moe_ffn_prep_sigmoid: module.load_function("moe_ffn_prep_sigmoid_bias")?,
             attn_prep: module.load_function("attn_prep_rms_quant")?,
             silu_mul: module.load_function("silu_mul_f32")?,
             add: module.load_function("add_f32")?,

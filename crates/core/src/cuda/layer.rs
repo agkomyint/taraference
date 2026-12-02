@@ -71,6 +71,7 @@ fn decode_should_skip_ffn(layer: usize, n_layer: usize) -> bool {
 }
 
 /// Dimensions for one forward chunk (prefill or decode).
+#[derive(Clone)]
 pub(crate) struct ChunkDims {
     pub n_tok: i32,
     pub n_tok_u: usize,
@@ -92,6 +93,8 @@ pub(crate) struct ChunkDims {
     pub scale: f32,
     /// Read pos0 from `CudaModel::d_pos0` (CUDA-graph safe single-token path).
     pub use_device_pos: bool,
+    /// Sliding attention window (0 = full causal).
+    pub window: i32,
 }
 
 impl CudaModel {
@@ -104,6 +107,17 @@ impl CudaModel {
             )
         } else {
             None
+        };
+        // Per-layer RoPE theta / sliding window (Tara 2.0 local vs global layers).
+        let per_layer;
+        let d = if self.cfg.layer_rope_theta.is_empty() && self.cfg.layer_window.is_empty() {
+            d
+        } else {
+            let mut dl = d.clone();
+            dl.theta = self.cfg.layer_theta(li);
+            dl.window = self.cfg.layer_window(li) as i32;
+            per_layer = dl;
+            &per_layer
         };
         // Debug: skip entire transformer body (identity residual).
         if !flag_identity() {
@@ -1507,6 +1521,7 @@ impl CudaModel {
                 theta: d.theta,
                 scale: d.scale,
                 use_device_pos: false,
+                window: d.window,
             };
             self.ffn_block_moe_one(li, &d1)?;
             let out = self.stream.clone_dtoh(&self.x)?;
@@ -1528,6 +1543,8 @@ impl CudaModel {
             is_q4,
             is_f16,
             is_q4_bm,
+            n_shared,
+            has_bias,
         ) = match &self.layers[li].ffn {
             super::types::LayerFfn::Moe(m) => (
                 m.n_experts,
@@ -1538,6 +1555,8 @@ impl CudaModel {
                 m.gate_all.wtype == super::types::WType::Q4_0,
                 m.gate_all.wtype == super::types::WType::F16,
                 m.gate_all.wtype == super::types::WType::Q4_0_BM,
+                m.n_shared,
+                m.route_bias.is_some(),
             ),
             _ => unreachable!(),
         };
@@ -1560,7 +1579,42 @@ impl CudaModel {
         let down_cb = down_col_bytes as i32;
 
         // f16 experts: rms+router (float x). Q4: fused prep with quant.
-        if is_f16 {
+        if has_bias {
+            // Tara 2.0: sigmoid router + aux-free bias + shared expert slots.
+            let (router, bias) = match &self.layers[li].ffn {
+                super::types::LayerFfn::Moe(m) => (
+                    &m.router as *const _,
+                    m.route_bias.as_ref().unwrap() as *const _,
+                ),
+                _ => unreachable!(),
+            };
+            let (router, bias) = unsafe { (&*router, &*bias) };
+            let n_shared_i = n_shared as i32;
+            let ffn_norm = &self.layers[li].ffn_norm;
+            unsafe {
+                self.stream
+                    .launch_builder(&self.k.moe_ffn_prep_sigmoid)
+                    .arg(&self.x)
+                    .arg(ffn_norm)
+                    .arg(&mut self.xb)
+                    .arg(router)
+                    .arg(bias)
+                    .arg(&mut self.moe_idx)
+                    .arg(&mut self.moe_w)
+                    .arg(&mut self.q8_x)
+                    .arg(&mut self.q8_d)
+                    .arg(&n_embd_i)
+                    .arg(&n_exp_i)
+                    .arg(&top_k_i)
+                    .arg(&n_shared_i)
+                    .arg(&d.eps)
+                    .launch(LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        } else if is_f16 {
             let one = 1i32;
             unsafe {
                 self.stream
@@ -1691,7 +1745,7 @@ impl CudaModel {
             0i32
         };
 
-        for slot in 0..top_k {
+        for slot in 0..top_k + n_shared {
             let slot_i = slot as i32;
             let (gate_all, up_all, down_all): (
                 *const super::types::GpuMat,
@@ -1974,8 +2028,8 @@ impl CudaModel {
                         &self.stream,
                         &self.k,
                         &self.hb,
-                        &mut self.q8_x,
-                        &mut self.q8_d,
+                        &mut self.q8_ff,
+                        &mut self.q8_ff_d,
                         expert_ff_i,
                     )?;
                 }
@@ -1983,8 +2037,8 @@ impl CudaModel {
                     self.stream
                         .launch_builder(down_scale_k)
                         .arg(&down_all.data)
-                        .arg(&self.q8_x)
-                        .arg(&self.q8_d)
+                        .arg(&self.q8_ff)
+                        .arg(&self.q8_ff_d)
                         .arg(&mut self.x)
                         .arg(&self.moe_idx)
                         .arg(&self.moe_w)
@@ -2044,6 +2098,7 @@ impl CudaModel {
                             .arg(&self.d_pos0)
                             .arg(&d.n_tok)
                             .arg(&d.scale)
+                            .arg(&d.window)
                             .launch(LaunchConfig {
                                 grid_dim: (d.n_head_u as u32, d.n_tok_u as u32, 1),
                                 block_dim: (block_threads, 1, 1),
@@ -2065,6 +2120,7 @@ impl CudaModel {
                             .arg(&d.pos0_i)
                             .arg(&d.n_tok)
                             .arg(&d.scale)
+                            .arg(&d.window)
                             .launch(LaunchConfig {
                                 grid_dim: (d.n_head_u as u32, d.n_tok_u as u32, 1),
                                 block_dim: (block_threads, 1, 1),
@@ -2109,6 +2165,7 @@ impl CudaModel {
                             .arg(&one)
                             .arg(&n_split_i)
                             .arg(&d.scale)
+                            .arg(&d.window)
                             .launch(LaunchConfig {
                                 grid_dim: (d.n_head_u as u32, n_split, 1),
                                 block_dim: (block_threads, 1, 1),
@@ -2131,6 +2188,7 @@ impl CudaModel {
                             .arg(&one)
                             .arg(&n_split_i)
                             .arg(&d.scale)
+                            .arg(&d.window)
                             .launch(LaunchConfig {
                                 grid_dim: (d.n_head_u as u32, n_split, 1),
                                 block_dim: (block_threads, 1, 1),

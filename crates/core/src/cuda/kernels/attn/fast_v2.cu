@@ -19,7 +19,8 @@ extern "C" __global__ void attn_fast_v2(
     int head_dim,
     int pos0,
     int n_q,
-    float scale
+    float scale,
+    int window
 ) {
     int h = (int)blockIdx.x;
     int qi = (int)blockIdx.y;
@@ -46,7 +47,8 @@ extern "C" __global__ void attn_fast_v2(
     int d0 = tid;
     int d1 = tid + nt;
 
-    for (int t0 = 0; t0 < seq_len; t0 += ATTN_TILE) {
+    int t_lo = (window > 0 && seq_len > window) ? seq_len - window : 0;
+    for (int t0 = t_lo; t0 < seq_len; t0 += ATTN_TILE) {
         int tlen = seq_len - t0;
         if (tlen > ATTN_TILE) tlen = ATTN_TILE;
 
@@ -110,7 +112,8 @@ extern "C" __global__ void attn_fast_v2_d(
     int head_dim,
     const int* __restrict__ pos0_ptr,
     int n_q,
-    float scale
+    float scale,
+    int window
 ) {
     int pos0 = pos0_ptr[0];
     int h = (int)blockIdx.x;
@@ -138,7 +141,8 @@ extern "C" __global__ void attn_fast_v2_d(
     int d0 = tid;
     int d1 = tid + nt;
 
-    for (int t0 = 0; t0 < seq_len; t0 += ATTN_TILE) {
+    int t_lo = (window > 0 && seq_len > window) ? seq_len - window : 0;
+    for (int t0 = t_lo; t0 < seq_len; t0 += ATTN_TILE) {
         int tlen = seq_len - t0;
         if (tlen > ATTN_TILE) tlen = ATTN_TILE;
 
